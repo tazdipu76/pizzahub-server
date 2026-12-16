@@ -12,6 +12,7 @@
   "type": "module",
   "dependencies": {
     "express": "^5.3.0",
+    "jose": "^6.3.1",
     "mongodb": "^7.10.0"
   },
   "devDependencies": {
