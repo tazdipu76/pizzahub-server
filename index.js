@@ -19,8 +19,8 @@ async function connectToMongoDB() {
     if (!groupCollection) {
       await client.connect();
       console.log("You successfully connected to MongoDB!");
-      const db = client.db("studycircle");
-      groupCollection = db.collection("groups");
+      const db = client.db("wedding-planner");
+      groupCollection = db.collection("collection-name");
     }
     return groupCollection;
   } catch (err) {
