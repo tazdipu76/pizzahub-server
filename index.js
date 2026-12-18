@@ -205,3 +205,113 @@ async function uploadToImgBB(file) {
 
   return data.data.url;
 }
+
+// ============================================================================
+// 4. CORS & Stripe Webhook (MUST be before express.json())
+// ============================================================================
+const allowedOrigin = process.env.FRONTEND_URL || process.env.CLIENT_URL || "http://localhost:3000";
+
+app.use(
+  cors({
+    origin: allowedOrigin,
+    credentials: true,
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
+
+app.post(
+  "/webhooks/stripe",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    const secretKey = process.env.STRIPE_SECRET_KEY;
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+    if (!secretKey || !webhookSecret) {
+      return res.status(500).json({ message: "Stripe webhook not configured" });
+    }
+
+    const stripe = new Stripe(secretKey);
+    const sig = req.headers["stripe-signature"];
+
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
+    } catch {
+      return res.status(400).json({ message: "Invalid webhook signature" });
+    }
+
+    const db = await getDb();
+    const users = db.collection("users");
+    const transactions = db.collection("transactions");
+
+    try {
+      if (event.type === "checkout.session.completed") {
+        const session = event.data.object;
+        const vendorId = session.metadata?.vendorId;
+        const existingTx = await transactions.findOne({ stripeEventId: event.id });
+
+        if (!existingTx && vendorId) {
+          const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+          const filter = ObjectId.isValid(vendorId)
+            ? { $or: [{ _id: new ObjectId(vendorId) }, { id: vendorId }] }
+            : { id: vendorId };
+
+          await users.updateOne(filter, {
+            $set: {
+              subscriptionPlan: "premium",
+              subscriptionExpiresAt: expiresAt,
+              stripeCustomerId: session.customer || null,
+              stripeSubscriptionId: session.subscription || null,
+              updatedAt: new Date(),
+            },
+          });
+
+          await transactions.insertOne({
+            stripeEventId: event.id,
+            sessionId: session.id,
+            vendorId,
+            plan: "premium",
+            amount: (session.amount_total || 0) / 100,
+            currency: session.currency || "usd",
+            status: "succeeded",
+            createdAt: new Date(),
+          });
+        }
+      }
+
+      if (
+        event.type === "customer.subscription.deleted" ||
+        event.type === "invoice.payment_failed"
+      ) {
+        const obj = event.data.object;
+        if (obj.customer) {
+          await users.updateMany(
+            { stripeCustomerId: obj.customer },
+            {
+              $set: {
+                subscriptionPlan: "free",
+                subscriptionExpiresAt: new Date(),
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+      }
+
+      return res.json({ received: true });
+    } catch {
+      return res.status(500).json({ message: "Webhook processing failed" });
+    }
+  }
+);
+
+app.use(express.json({ limit: "1mb" }));
+app.use(
+  "/api",
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  })
+);
