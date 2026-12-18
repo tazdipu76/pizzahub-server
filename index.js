@@ -445,3 +445,39 @@ app.get("/api/menu/:id", async (req, res) => {
     return res.status(500).json({ message: "Failed to fetch menu item" });
   }
 });
+
+// ============================================================================
+// 6. Profile & Upload Routes
+// ============================================================================
+app.patch("/api/profile", authenticateJWT, async (req, res) => {
+  try {
+    const { name, image, businessName } = req.body || {};
+    const updates = { updatedAt: new Date() };
+
+    if (typeof name === "string" && name.trim().length >= 2) {
+      updates.name = name.trim();
+    }
+    if (typeof image === "string") {
+      updates.image = image.trim();
+    }
+    if (req.auth.user.role === "vendor" && typeof businessName === "string") {
+      updates.businessName = businessName.trim();
+    }
+
+    const db = await getDb();
+    await db.collection("users").updateOne({ _id: req.auth.user._id }, { $set: updates });
+
+    return res.json({ message: "Profile updated", updates });
+  } catch {
+    return res.status(500).json({ message: "Failed to update profile" });
+  }
+});
+
+app.post("/api/uploads/image", authenticateJWT, upload.single("image"), async (req, res) => {
+  try {
+    const url = await uploadToImgBB(req.file);
+    return res.json({ url });
+  } catch (err) {
+    return res.status(400).json({ message: err.message || "Upload failed" });
+  }
+});
