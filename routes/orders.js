@@ -73,7 +73,12 @@ customerRouter.patch("/:id/cancel", authenticateJWT, requireCustomer, asyncHandl
 // --- Vendor: incoming orders + accept/reject once ---------------------------
 vendorRouter.get("/orders", authenticateJWT, requireVendor, asyncHandler(async (req, res) => {
   const db = await getDb();
-  const orders = await db.collection("orders").find({ vendorId: req.userId }).sort({ createdAt: -1 }).toArray();
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 100));
+  const query = { vendorId: req.userId };
+  if (req.query.status && ["pending", "accepted", "rejected", "cancelled"].includes(req.query.status)) {
+    query.status = req.query.status;
+  }
+  const orders = await db.collection("orders").find(query).sort({ createdAt: -1 }).limit(limit).toArray();
   res.json({ orders });
 }));
 
