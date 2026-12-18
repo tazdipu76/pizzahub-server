@@ -54,6 +54,13 @@ router.get("/admin/list", authenticateJWT, requireAdmin, asyncHandler(async (req
   res.json({ users: docs.map(normalizeUser), ...pageMeta(total, page, limit) });
 }));
 
+router.get("/admin/:id", authenticateJWT, requireAdmin, asyncHandler(async (req, res) => {
+  const db = await getDb();
+  const doc = await db.collection("user").findOne({ _id: String(req.params.id) });
+  if (!doc) return res.status(404).json({ error: "User not found" });
+  res.json({ user: normalizeUser(doc) });
+}));
+
 router.patch("/admin/:id/block", authenticateJWT, requireAdmin, asyncHandler(async (req, res) => {
   const isBlocked = Boolean(req.body?.isBlocked);
   if (String(req.params.id) === req.userId && isBlocked) {
