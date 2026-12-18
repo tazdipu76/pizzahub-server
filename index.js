@@ -315,3 +315,133 @@ app.use(
     legacyHeaders: false,
   })
 );
+
+
+
+// ============================================================================
+// 5. Health & Public Routes
+// ============================================================================
+app.get("/health", async (req, res) => {
+  try {
+    const db = await getDb();
+    await db.command({ ping: 1 });
+    return res.json({ status: "ok" });
+  } catch {
+    return res.status(500).json({ status: "error" });
+  }
+});
+
+app.get("/api/menu", async (req, res) => {
+  try {
+    const db = await getDb();
+    const menuItems = db.collection("menuItems");
+    const users = db.collection("users");
+
+    const {
+      search = "",
+      category = "",
+      location = "",
+      sort = "newest",
+      page = "1",
+      limit = "12",
+      featured = "",
+    } = req.query;
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 12));
+
+    const query = { status: "approved", isActive: { $ne: false } };
+    if (String(search).trim()) {
+      query.itemName = { $regex: String(search).trim(), $options: "i" };
+    }
+    if (category && category !== "all") {
+      query.category = category;
+    }
+    if (String(location).trim()) {
+      query.location = { $regex: String(location).trim(), $options: "i" };
+    }
+
+    let sortSpec = { createdAt: -1 };
+    if (sort === "price_asc") sortSpec = { price: 1 };
+    if (sort === "price_desc") sortSpec = { price: -1 };
+    if (featured === "true") sortSpec = { isVendorPremium: -1, createdAt: -1 };
+
+    const total = await menuItems.countDocuments(query);
+    const items = await menuItems
+      .find(query)
+      .sort(sortSpec)
+      .skip((pageNum - 1) * limitNum)
+      .limit(limitNum)
+      .toArray();
+
+    const vendorIds = [...new Set(items.map((i) => i.vendorId).filter(Boolean))];
+    const vendorDocs = vendorIds.length
+      ? await users
+          .find({
+            $or: [
+              { id: { $in: vendorIds } },
+              {
+                _id: {
+                  $in: vendorIds
+                    .filter((id) => ObjectId.isValid(id))
+                    .map((id) => new ObjectId(id)),
+                },
+              },
+            ],
+          })
+          .project({ name: 1, businessName: 1, subscriptionPlan: 1, image: 1 })
+          .toArray()
+      : [];
+
+    const vendorMap = new Map();
+    for (const v of vendorDocs) {
+      vendorMap.set(String(v._id), v);
+      if (v.id) vendorMap.set(v.id, v);
+    }
+
+    const enriched = items.map((item) => {
+      const v = vendorMap.get(item.vendorId);
+      return {
+        ...item,
+        vendorName: v?.businessName || v?.name || "PizzaHub Kitchen",
+        vendorPlan: v?.subscriptionPlan || "free",
+      };
+    });
+
+    return res.json({
+      items: enriched,
+      pagination: {
+        page: pageNum,
+        limit: limitNum,
+        total,
+        totalPages: Math.ceil(total / limitNum),
+      },
+    });
+  } catch {
+    return res.status(500).json({ message: "Failed to load menu items" });
+  }
+});
+
+app.get("/api/menu/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid menu item ID" });
+    }
+
+    const db = await getDb();
+    const item = await db.collection("menuItems").findOne({
+      _id: new ObjectId(id),
+      status: "approved",
+      isActive: { $ne: false },
+    });
+
+    if (!item) {
+      return res.status(404).json({ message: "Menu item not found" });
+    }
+
+    return res.json({ item });
+  } catch {
+    return res.status(500).json({ message: "Failed to fetch menu item" });
+  }
+});
