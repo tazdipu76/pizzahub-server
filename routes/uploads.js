@@ -2,7 +2,7 @@ import { Router } from "express";
 import { MongoServerError } from "mongodb";
 import { authenticateJWT, requireCustomer } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, parseObjectId } from "../lib/helpers.js";
+import { asyncHandler, parseObjectId, userFilter } from "../lib/helpers.js";
 import { imageUpload, uploadToImgBB } from "../lib/imgbb.js";
 
 const router = Router();
@@ -71,7 +71,7 @@ router.post("/favorites/:itemId", authenticateJWT, requireCustomer, asyncHandler
   const adding = !favorites.has(key);
   if (adding) favorites.add(key); else favorites.delete(key);
   const next = [...favorites];
-  await db.collection("user").updateOne({ _id: req.userId }, { $set: { favorites: next, updatedAt: new Date() } });
+  await db.collection("user").updateOne(userFilter(req.userId), { $set: { favorites: next, updatedAt: new Date() } });
   res.json({ favorites: next, isFavorite: adding });
 }));
 

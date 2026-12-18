@@ -2,7 +2,7 @@ import { Router } from "express";
 import { MongoServerError } from "mongodb";
 import { authenticateJWT, requireVendor } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, isPremiumActive } from "../lib/helpers.js";
+import { asyncHandler, isPremiumActive, userFilter } from "../lib/helpers.js";
 import { frontendUrl, getStripe, premiumPriceId } from "../lib/stripe.js";
 
 export const checkoutRouter = Router();
@@ -80,7 +80,7 @@ export async function stripeWebhook(req, res) {
         }
         const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
         await db.collection("user").updateOne(
-          { _id: String(vendorId) },
+          userFilter(vendorId),
           {
             $set: {
               subscriptionPlan: "premium",

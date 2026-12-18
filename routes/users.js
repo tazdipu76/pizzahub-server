@@ -1,13 +1,13 @@
 import { Router } from "express";
 import { authenticateJWT, requireAdmin } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, escapeRegex, normalizeUser, pagination, pageMeta } from "../lib/helpers.js";
+import { asyncHandler, escapeRegex, normalizeUser, pagination, pageMeta, userFilter } from "../lib/helpers.js";
 
 const router = Router();
 
 export async function vendorInfo(db, vendorId) {
   if (!vendorId) return null;
-  const u = await db.collection("user").findOne({ _id: String(vendorId) });
+  const u = await db.collection("user").findOne(userFilter(vendorId));
   if (!u) return null;
   const exp = u.subscriptionExpiresAt ? new Date(u.subscriptionExpiresAt) : null;
   return {
@@ -34,8 +34,8 @@ router.patch("/me", authenticateJWT, asyncHandler(async (req, res) => {
   if (!Object.keys(allowed).length) return res.status(400).json({ error: "No updatable fields provided" });
   allowed.updatedAt = new Date();
   const db = await getDb();
-  await db.collection("user").updateOne({ _id: req.userId }, { $set: allowed });
-  const fresh = normalizeUser(await db.collection("user").findOne({ _id: req.userId }));
+  await db.collection("user").updateOne(userFilter(req.userId), { $set: allowed });
+  const fresh = normalizeUser(await db.collection("user").findOne(userFilter(req.userId)));
   res.json({ user: fresh });
 }));
 
@@ -56,7 +56,7 @@ router.get("/admin/list", authenticateJWT, requireAdmin, asyncHandler(async (req
 
 router.get("/admin/:id", authenticateJWT, requireAdmin, asyncHandler(async (req, res) => {
   const db = await getDb();
-  const doc = await db.collection("user").findOne({ _id: String(req.params.id) });
+  const doc = await db.collection("user").findOne(userFilter(req.params.id));
   if (!doc) return res.status(404).json({ error: "User not found" });
   res.json({ user: normalizeUser(doc) });
 }));
@@ -68,7 +68,7 @@ router.patch("/admin/:id/block", authenticateJWT, requireAdmin, asyncHandler(asy
   }
   const db = await getDb();
   const r = await db.collection("user").updateOne(
-    { _id: String(req.params.id) },
+    userFilter(req.params.id),
     { $set: { isBlocked, updatedAt: new Date() } },
   );
   if (!r.matchedCount) return res.status(404).json({ error: "User not found" });
