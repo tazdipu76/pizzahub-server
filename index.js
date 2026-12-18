@@ -481,3 +481,217 @@ app.post("/api/uploads/image", authenticateJWT, upload.single("image"), async (r
     return res.status(400).json({ message: err.message || "Upload failed" });
   }
 });
+
+// ============================================================================
+// 7. Vendor Routes
+// ============================================================================
+app.post(
+  "/api/vendor/menu",
+  authenticateJWT,
+  requireVendor,
+  upload.single("image"),
+  async (req, res) => {
+    try {
+      const { itemName, category, description, price, location } = req.body || {};
+      const parsedPrice = Number(price);
+
+      if (
+        !itemName ||
+        !category ||
+        !description ||
+        !location ||
+        Number.isNaN(parsedPrice) ||
+        parsedPrice <= 0
+      ) {
+        return res.status(400).json({ message: "All required fields must be valid" });
+      }
+      if (!CATEGORIES.includes(category)) {
+        return res.status(400).json({ message: "Invalid category" });
+      }
+      if (!req.file) {
+        return res.status(400).json({ message: "Menu item image is required" });
+      }
+
+      const db = await getDb();
+      const menuItems = db.collection("menuItems");
+      const vendorId = req.auth.user.authUserId;
+
+      if (req.auth.user.effectivePlan !== "premium") {
+        const activeCount = await menuItems.countDocuments({
+          vendorId,
+          isActive: { $ne: false },
+          status: { $ne: "rejected" },
+        });
+        if (activeCount >= 3) {
+          return res.status(403).json({
+            message:
+              "Free plan allows up to 3 active menu items. Upgrade to Premium for unlimited items.",
+          });
+        }
+      }
+
+      const imageUrl = await uploadToImgBB(req.file);
+      const now = new Date();
+
+      const doc = {
+        vendorId,
+        itemName: String(itemName).trim(),
+        category,
+        description: String(description).trim(),
+        price: parsedPrice,
+        location: String(location).trim(),
+        images: [imageUrl],
+        isActive: true,
+        isVendorPremium: req.auth.user.effectivePlan === "premium",
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const result = await menuItems.insertOne(doc);
+      return res.status(201).json({ item: { ...doc, _id: result.insertedId } });
+    } catch (err) {
+      return res.status(400).json({ message: err.message || "Failed to create menu item" });
+    }
+  }
+);
+
+app.get("/api/vendor/menu", authenticateJWT, requireVendor, async (req, res) => {
+  const db = await getDb();
+  const items = await db
+    .collection("menuItems")
+    .find({ vendorId: req.auth.user.authUserId })
+    .sort({ createdAt: -1 })
+    .toArray();
+  return res.json({ items });
+});
+
+app.patch("/api/vendor/menu/:id", authenticateJWT, requireVendor, async (req, res) => {
+  const { id } = req.params;
+  if (!ObjectId.isValid(id)) return res.status(400).json({ message: "Invalid ID" });
+
+  const db = await getDb();
+  const menuItems = db.collection("menuItems");
+  const item = await menuItems.findOne({ _id: new ObjectId(id) });
+
+  if (!item) return res.status(404).json({ message: "Item not found" });
+  if (item.vendorId !== req.auth.user.authUserId) {
+    return res.status(403).json({ message: "Not your menu item" });
+  }
+
+  const updates = { updatedAt: new Date() };
+  if (typeof req.body.isActive === "boolean") {
+    if (req.body.isActive && req.auth.user.effectivePlan !== "premium") {
+      const activeCount = await menuItems.countDocuments({
+        vendorId: req.auth.user.authUserId,
+        isActive: true,
+        _id: { $ne: item._id },
+      });
+      if (activeCount >= 3) {
+        return res.status(403).json({ message: "Free plan limit of 3 active items reached" });
+      }
+    }
+    updates.isActive = req.body.isActive;
+  }
+
+  if (req.body.itemName) updates.itemName = String(req.body.itemName).trim();
+  if (req.body.description) updates.description = String(req.body.description).trim();
+  if (req.body.location) updates.location = String(req.body.location).trim();
+  if (req.body.price !== undefined && Number(req.body.price) > 0) {
+    updates.price = Number(req.body.price);
+    if (item.status === "approved") updates.status = "pending";
+  }
+
+  await menuItems.updateOne({ _id: item._id }, { $set: updates });
+  return res.json({ message: "Menu item updated" });
+});
+
+app.delete("/api/vendor/menu/:id", authenticateJWT, requireVendor, async (req, res) => {
+  const { id } = req.params;
+  if (!ObjectId.isValid(id)) return res.status(400).json({ message: "Invalid ID" });
+
+  const db = await getDb();
+  const menuItems = db.collection("menuItems");
+  const item = await menuItems.findOne({ _id: new ObjectId(id) });
+
+  if (!item) return res.status(404).json({ message: "Item not found" });
+  if (item.vendorId !== req.auth.user.authUserId) {
+    return res.status(403).json({ message: "Not your menu item" });
+  }
+
+  await menuItems.deleteOne({ _id: item._id });
+  return res.json({ message: "Menu item deleted" });
+});
+
+app.post(
+  "/api/vendor/subscription/checkout",
+  authenticateJWT,
+  requireVendor,
+  async (req, res) => {
+    try {
+      const secretKey = process.env.STRIPE_SECRET_KEY;
+      const priceId = process.env.STRIPE_PRICE_ID || "price_1Uo1giKAYpLLu7v5C56JfbRr";
+      const frontendUrl =
+        process.env.FRONTEND_URL || process.env.CLIENT_URL || "http://localhost:3000";
+
+      if (!secretKey) {
+        return res.status(500).json({ message: "Stripe is not configured" });
+      }
+      if (req.auth.user.effectivePlan === "premium") {
+        return res.status(400).json({ message: "Already on an active Premium plan" });
+      }
+
+      const stripe = new Stripe(secretKey);
+      const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        payment_method_types: ["card"],
+        customer_email: req.auth.user.email,
+        line_items: [{ price: priceId, quantity: 1 }],
+        metadata: {
+          vendorId: req.auth.user.authUserId,
+          email: req.auth.user.email,
+        },
+        success_url: `${frontendUrl}/dashboard/vendor?subscription=success`,
+        cancel_url: `${frontendUrl}/dashboard/vendor?subscription=cancelled`,
+      });
+
+      return res.json({ url: session.url, sessionId: session.id });
+    } catch {
+      return res.status(500).json({ message: "Failed to create Checkout Session" });
+    }
+  }
+);
+
+app.get("/api/vendor/orders", authenticateJWT, requireVendor, async (req, res) => {
+  const db = await getDb();
+  const orders = await db
+    .collection("orders")
+    .find({ vendorId: req.auth.user.authUserId })
+    .sort({ createdAt: -1 })
+    .toArray();
+  return res.json({ orders });
+});
+
+app.patch("/api/vendor/orders/:id/status", authenticateJWT, requireVendor, async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body || {};
+  if (!ObjectId.isValid(id)) return res.status(400).json({ message: "Invalid ID" });
+  if (!["accepted", "rejected"].includes(status)) {
+    return res.status(400).json({ message: "Invalid status transition" });
+  }
+
+  const db = await getDb();
+  const order = await db.collection("orders").findOne({ _id: new ObjectId(id) });
+  if (!order) return res.status(404).json({ message: "Order not found" });
+  if (order.vendorId !== req.auth.user.authUserId) {
+    return res.status(403).json({ message: "Not your order" });
+  }
+  if (order.status !== "pending") {
+    return res.status(400).json({ message: "Order status can only be decided once while pending" });
+  }
+
+  await db
+    .collection("orders")
+    .updateOne({ _id: order._id }, { $set: { status, updatedAt: new Date() } });
+  return res.json({ message: `Order ${status}` });
+});
