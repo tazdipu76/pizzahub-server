@@ -72,3 +72,96 @@ async function closeDb() {
     mongoClientPromise = null;
   }
 }
+
+// ============================================================================
+// 2. JWKS / JWT Verification (jose only — NO Better Auth in Express)
+// ============================================================================
+let jwksResolver = null;
+
+function getJwks() {
+  if (!jwksResolver) {
+    const jwksUrl = process.env.AUTH_JWKS_URL;
+    if (!jwksUrl) {
+      throw new Error("AUTH_JWKS_URL is not configured");
+    }
+    jwksResolver = createRemoteJWKSet(new URL(jwksUrl));
+  }
+  return jwksResolver;
+}
+
+async function authenticateJWT(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const [scheme, token] = authHeader.split(" ");
+
+    if (scheme !== "Bearer" || !token) {
+      return res.status(401).json({ message: "Missing or invalid authorization token" });
+    }
+
+    const verifyOptions = {
+      algorithms: [process.env.AUTH_JWT_ALGORITHM || "EdDSA"],
+    };
+    if (process.env.AUTH_ISSUER) verifyOptions.issuer = process.env.AUTH_ISSUER;
+    if (process.env.AUTH_AUDIENCE) verifyOptions.audience = process.env.AUTH_AUDIENCE;
+
+    const { payload } = await jwtVerify(token, getJwks(), verifyOptions);
+    const sub = payload.sub;
+    if (!sub) {
+      return res.status(401).json({ message: "Token missing subject" });
+    }
+
+    const db = await getDb();
+    const users = db.collection("users");
+
+    let user = await users.findOne({ id: sub });
+    if (!user && ObjectId.isValid(sub)) {
+      user = await users.findOne({ _id: new ObjectId(sub) });
+    }
+    if (!user && payload.email) {
+      user = await users.findOne({ email: payload.email });
+    }
+
+    if (!user) {
+      return res.status(401).json({ message: "User not found" });
+    }
+    if (user.isBlocked) {
+      return res.status(403).json({ message: "Account is blocked" });
+    }
+
+    const now = new Date();
+    const isSubscriptionActive =
+      user.subscriptionPlan === "premium" &&
+      (!user.subscriptionExpiresAt || new Date(user.subscriptionExpiresAt) > now);
+
+    req.auth = {
+      payload,
+      user: {
+        ...user,
+        _idStr: String(user._id),
+        authUserId: user.id || String(user._id),
+        role: user.role || "customer",
+        effectivePlan: isSubscriptionActive ? "premium" : "free",
+      },
+    };
+
+    return next();
+  } catch {
+    return res.status(401).json({ message: "Invalid or expired JWT" });
+  }
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.auth?.user) {
+      return res.status(401).json({ message: "Authentication required" });
+    }
+    if (!roles.includes(req.auth.user.role)) {
+      return res.status(403).json({ message: "Insufficient permissions" });
+    }
+    return next();
+  };
+}
+
+const requireCustomer = requireRole("customer");
+const requireVendor = requireRole("vendor");
+const requireAdmin = requireRole("admin");
