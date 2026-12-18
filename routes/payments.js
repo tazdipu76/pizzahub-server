@@ -2,10 +2,22 @@ import { Router } from "express";
 import { MongoServerError } from "mongodb";
 import { authenticateJWT, requireVendor } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { isPremiumActive } from "../lib/helpers.js";
+import { asyncHandler, isPremiumActive } from "../lib/helpers.js";
 import { frontendUrl, getStripe, premiumPriceId } from "../lib/stripe.js";
 
 export const checkoutRouter = Router();
+
+checkoutRouter.get("/", authenticateJWT, requireVendor, asyncHandler(async (req, res) => {
+  const db = await getDb();
+  const transactions = await db.collection("transactions")
+    .find({ vendorId: req.userId }).sort({ createdAt: -1 }).limit(20).toArray();
+  res.json({
+    subscriptionPlan: req.user.effectivePlan,
+    subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+    isPremium: isPremiumActive(req.user),
+    transactions,
+  });
+}));
 
 checkoutRouter.post("/checkout", authenticateJWT, requireVendor, async (req, res, next) => {
   try {
