@@ -695,3 +695,215 @@ app.patch("/api/vendor/orders/:id/status", authenticateJWT, requireVendor, async
     .updateOne({ _id: order._id }, { $set: { status, updatedAt: new Date() } });
   return res.json({ message: `Order ${status}` });
 });
+
+// ============================================================================
+// 8. Customer Order Routes (No Stripe checkout)
+// ============================================================================
+app.post("/api/orders", authenticateJWT, requireCustomer, async (req, res) => {
+  try {
+    const { itemId, deliveryDate, deliveryAddress, message = "" } = req.body || {};
+    if (!ObjectId.isValid(itemId) || !deliveryDate || !deliveryAddress) {
+      return res.status(400).json({ message: "Item, delivery date, and address are required" });
+    }
+
+    const db = await getDb();
+    const item = await db.collection("menuItems").findOne({
+      _id: new ObjectId(itemId),
+      status: "approved",
+      isActive: { $ne: false },
+    });
+
+    if (!item) {
+      return res.status(404).json({ message: "Menu item is unavailable" });
+    }
+
+    const customerId = req.auth.user.authUserId;
+    if (item.vendorId === customerId) {
+      return res.status(403).json({ message: "Cannot order your own item" });
+    }
+
+    const duplicate = await db.collection("orders").findOne({
+      itemId: String(item._id),
+      customerId,
+      deliveryDate: String(deliveryDate),
+      status: { $in: ["pending", "accepted"] },
+    });
+    if (duplicate) {
+      return res.status(409).json({ message: "Duplicate active order for this item and date" });
+    }
+
+    const orderDoc = {
+      itemId: String(item._id),
+      itemName: item.itemName,
+      itemImage: item.images?.[0] || "",
+      unitPrice: Number(item.price),
+      vendorId: item.vendorId,
+      customerId,
+      customerName: req.auth.user.name,
+      customerEmail: req.auth.user.email,
+      deliveryDate: String(deliveryDate),
+      deliveryAddress: String(deliveryAddress).trim(),
+      message: String(message || "").trim(),
+      status: "pending",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await db.collection("orders").insertOne(orderDoc);
+    return res.status(201).json({ order: { ...orderDoc, _id: result.insertedId } });
+  } catch {
+    return res.status(500).json({ message: "Failed to place order" });
+  }
+});
+
+app.get("/api/orders/my", authenticateJWT, requireCustomer, async (req, res) => {
+  const db = await getDb();
+  const orders = await db
+    .collection("orders")
+    .find({ customerId: req.auth.user.authUserId })
+    .sort({ createdAt: -1 })
+    .toArray();
+  return res.json({ orders });
+});
+
+app.patch("/api/orders/:id/cancel", authenticateJWT, requireCustomer, async (req, res) => {
+  const { id } = req.params;
+  if (!ObjectId.isValid(id)) return res.status(400).json({ message: "Invalid ID" });
+
+  const db = await getDb();
+  const order = await db.collection("orders").findOne({ _id: new ObjectId(id) });
+  if (!order) return res.status(404).json({ message: "Order not found" });
+  if (order.customerId !== req.auth.user.authUserId) {
+    return res.status(403).json({ message: "Not your order" });
+  }
+  if (order.status !== "pending") {
+    return res.status(400).json({ message: "Only pending orders can be cancelled" });
+  }
+
+  await db
+    .collection("orders")
+    .updateOne({ _id: order._id }, { $set: { status: "cancelled", updatedAt: new Date() } });
+  return res.json({ message: "Order cancelled" });
+});
+
+// ============================================================================
+// 9. Admin Routes
+// ============================================================================
+app.get("/api/admin/overview", authenticateJWT, requireAdmin, async (req, res) => {
+  const db = await getDb();
+  const [
+    totalUsers,
+    totalVendors,
+    totalCustomers,
+    totalMenuItems,
+    pendingMenuItems,
+    totalTransactions,
+  ] = await Promise.all([
+    db.collection("users").countDocuments(),
+    db.collection("users").countDocuments({ role: "vendor" }),
+    db.collection("users").countDocuments({ role: "customer" }),
+    db.collection("menuItems").countDocuments(),
+    db.collection("menuItems").countDocuments({ status: "pending" }),
+    db.collection("transactions").countDocuments(),
+  ]);
+
+  return res.json({
+    totalUsers,
+    totalVendors,
+    totalCustomers,
+    totalMenuItems,
+    pendingMenuItems,
+    totalTransactions,
+  });
+});
+
+app.get("/api/admin/users", authenticateJWT, requireAdmin, async (req, res) => {
+  const { search = "", role = "" } = req.query;
+  const query = {};
+  if (role && role !== "all") query.role = role;
+  if (String(search).trim()) {
+    const regex = { $regex: String(search).trim(), $options: "i" };
+    query.$or = [{ name: regex }, { email: regex }];
+  }
+
+  const db = await getDb();
+  const users = await db
+    .collection("users")
+    .find(query)
+    .project({ password: 0 })
+    .sort({ createdAt: -1 })
+    .toArray();
+  return res.json({ users });
+});
+
+app.get("/api/admin/menu", authenticateJWT, requireAdmin, async (req, res) => {
+  const { status = "", search = "" } = req.query;
+  const query = {};
+  if (status && status !== "all") query.status = status;
+  if (String(search).trim()) {
+    query.itemName = { $regex: String(search).trim(), $options: "i" };
+  }
+
+  const db = await getDb();
+  const items = await db
+    .collection("menuItems")
+    .find(query)
+    .sort({ createdAt: -1 })
+    .toArray();
+  return res.json({ items });
+});
+
+app.patch("/api/admin/menu/:id/status", authenticateJWT, requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  const { status, isActive } = req.body || {};
+  if (!ObjectId.isValid(id)) return res.status(400).json({ message: "Invalid ID" });
+
+  const updates = { updatedAt: new Date() };
+  if (status && ["pending", "approved", "rejected"].includes(status)) {
+    updates.status = status;
+  }
+  if (typeof isActive === "boolean") {
+    updates.isActive = isActive;
+  }
+
+  const db = await getDb();
+  await db.collection("menuItems").updateOne({ _id: new ObjectId(id) }, { $set: updates });
+  return res.json({ message: "Menu item status updated" });
+});
+
+app.delete("/api/admin/menu/:id", authenticateJWT, requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  if (!ObjectId.isValid(id)) return res.status(400).json({ message: "Invalid ID" });
+
+  const db = await getDb();
+  await db.collection("menuItems").deleteOne({ _id: new ObjectId(id) });
+  return res.json({ message: "Menu item deleted" });
+});
+
+app.get("/api/admin/transactions", authenticateJWT, requireAdmin, async (req, res) => {
+  const db = await getDb();
+  const transactions = await db
+    .collection("transactions")
+    .find({})
+    .sort({ createdAt: -1 })
+    .toArray();
+  return res.json({ transactions });
+});
+
+// ============================================================================
+// 10. Server Startup & Graceful Shutdown
+// ============================================================================
+const server = app.listen(port, () => {
+  console.log(`PizzaHub Express server running on port ${port}`);
+});
+
+async function shutdown(signal) {
+  console.log(`Received ${signal}, closing MongoDB connection...`);
+  server.close(async () => {
+    await closeDb();
+    process.exit(0);
+  });
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
