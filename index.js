@@ -26,7 +26,9 @@ app.use(
 
 app.use(express.json({ limit: "1mb" }));
 
-// ROUTES_MOUNTED_HERE
+import usersRouter from "./routes/users.js";
+
+app.use("/api/users", usersRouter);
 
 app.get("/", (req, res) => res.json({ name: "PizzaHub API", status: "ok" }));
 app.get("/health", async (req, res) => {
