@@ -3,7 +3,7 @@
 // Items are inserted as APPROVED + active so the homepage/browse pages have
 // content. Real vendor submissions still start as "pending" via the API.
 import "dotenv/config";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 
 const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
 const dbName = process.env.MONGODB_DATABASE || process.env.DB_NAME || "wedding-planner";
@@ -24,7 +24,9 @@ const client = new MongoClient(uri);
 try {
   await client.connect();
   const db = client.db(dbName);
-  const vendor = await db.collection("user").findOne({ _id: String(vendorId) });
+  const vendor = await db
+    .collection("user")
+    .findOne(ObjectId.isValid(vendorId) ? { $or: [{ _id: new ObjectId(vendorId) }, { _id: String(vendorId) }] } : { _id: String(vendorId) });
   if (!vendor) throw new Error(`No user found with _id=${vendorId}`);
   const now = new Date();
   const docs = samples.map(([itemName, category, description, price, location]) => ({
