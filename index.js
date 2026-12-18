@@ -1,69 +1,74 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
-import { closeDb, ensureIndexes, getDb } from "./lib/db.js";
+import rateLimit from "express-rate-limit";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+import { MongoClient, ObjectId } from "mongodb";
+import multer from "multer";
+import Stripe from "stripe";
 
 const app = express();
-const port = process.env.PORT || 8000;
-const allowedOrigins = [
-  process.env.FRONTEND_URL,
-  process.env.CLIENT_URL,
-  "http://localhost:3000",
-].filter(Boolean);
+const port = process.env.PORT || 5000;
 
-app.use(
-  cors({
-    origin(origin, cb) {
-      if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
-      return cb(new Error("CORS: origin not allowed"));
-    },
-    credentials: true,
-  }),
-);
+const CATEGORIES = [
+  "Classic Pizzas",
+  "Vegetarian Pizzas",
+  "Meat Lovers",
+  "Specialty / Gourmet Pizzas",
+  "Sides & Appetizers",
+  "Beverages & Desserts",
+];
 
-// Stripe webhook needs the raw body for signature verification and will be
-// mounted BEFORE express.json() (see routes/subscriptions.js mount below).
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
-app.use(express.json({ limit: "1mb" }));
+// ============================================================================
+// 1. MongoDB Singleton Connection (No per-request close, no stale promise)
+// ============================================================================
+let mongoClientPromise = null;
+let mongoClientInstance = null;
 
-import usersRouter from "./routes/users.js";
+async function getDb() {
+  const uri = process.env.MONGODB_URI;
+  const dbName = process.env.MONGODB_DATABASE;
 
-app.use("/api/users", usersRouter);
-
-app.get("/", (req, res) => res.json({ name: "PizzaHub API", status: "ok" }));
-app.get("/health", async (req, res) => {
-  try {
-    await getDb();
-    res.json({ status: "ok", db: "connected" });
-  } catch {
-    res.status(503).json({ status: "error", db: "unavailable" });
+  if (!uri) {
+    throw new Error("MONGODB_URI is not configured");
   }
-});
 
-app.use((req, res) => res.status(404).json({ error: "Route not found" }));
-// eslint-disable-next-line no-unused-vars
-app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(err.status || 500).json({ error: "Internal server error" });
-});
-
-const server = app.listen(port, async () => {
-  try {
-    const db = await getDb();
-    await ensureIndexes(db);
-    console.log(`PizzaHub API listening on port ${port}`);
-  } catch (err) {
-    console.error("Failed to connect to MongoDB at startup:", err);
-    process.exit(1);
-  }
-});
-
-// Close the MongoClient only on controlled graceful shutdown — never per request.
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, async () => {
-    server.close(async () => {
-      await closeDb();
-      process.exit(0);
+  if (!mongoClientPromise) {
+    const client = new MongoClient(uri, {
+      maxPoolSize: 20,
+      minPoolSize: 2,
+      serverSelectionTimeoutMS: 10000,
     });
-  });
+
+    mongoClientPromise = client
+      .connect()
+      .then((connected) => {
+        mongoClientInstance = connected;
+        return connected;
+      })
+      .catch((err) => {
+        mongoClientPromise = null;
+        mongoClientInstance = null;
+        throw err;
+      });
+  }
+
+  const client = await mongoClientPromise;
+  return dbName ? client.db(dbName) : client.db();
+}
+
+async function closeDb() {
+  if (mongoClientInstance) {
+    await mongoClientInstance.close();
+    mongoClientInstance = null;
+    mongoClientPromise = null;
+  }
 }
