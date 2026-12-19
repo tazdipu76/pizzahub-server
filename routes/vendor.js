@@ -1,22 +1,18 @@
 import { Router } from "express";
 import { authenticateJWT, requireVendor } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { CATEGORIES, FREE_ACTIVE_ITEM_LIMIT, asyncHandler, isPremiumActive, parseObjectId } from "../lib/helpers.js";
+import { CATEGORIES, asyncHandler, isPremiumActive, parseObjectId } from "../lib/helpers.js";
 import { imageUpload, uploadToImgBB } from "../lib/imgbb.js";
 
 const router = Router();
 router.use(authenticateJWT, requireVendor);
 
-async function countActive(db, vendorId, excludeId = null) {
-  const query = { vendorId, isActive: true, status: { $ne: "rejected" } };
-  if (excludeId) query._id = { $ne: excludeId };
-  return db.collection("menuItems").countDocuments(query);
-}
-
-function freeLimitResponse(res) {
+// Free vendors may not add pizzas at all (limit is exactly zero). The backend
+// is the final authority — this check runs on the authenticated user only.
+function premiumRequiredResponse(res) {
   return res.status(403).json({
-    error: `Free plan allows up to ${FREE_ACTIVE_ITEM_LIMIT} active menu items. Upgrade to Premium for unlimited items.`,
-    code: "FREE_PLAN_LIMIT",
+    error: "Premium is required to add pizzas. Upgrade to Lifetime Premium (one-time payment) to start selling.",
+    code: "PREMIUM_REQUIRED",
   });
 }
 
@@ -35,11 +31,15 @@ router.get("/stats", asyncHandler(async (req, res) => {
     totalItems, activeItems, pendingItems, pendingOrders, acceptedOrders,
     subscriptionPlan: req.user.effectivePlan,
     subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+    lifetimePremium: Boolean(req.user.lifetimePremium || req.user.premiumPurchasedAt),
+    premiumPurchasedAt: req.user.premiumPurchasedAt || null,
     isPremium: isPremiumActive(req.user),
   });
 }));
 
 router.post("/menu", imageUpload.single("image"), asyncHandler(async (req, res) => {
+  if (!isPremiumActive(req.user)) return premiumRequiredResponse(res);
+
   const { itemName, category, description, price, location } = req.body || {};
   const parsedPrice = Number(price);
   if (!String(itemName || "").trim() || !String(description || "").trim() || !String(location || "").trim()
@@ -50,9 +50,6 @@ router.post("/menu", imageUpload.single("image"), asyncHandler(async (req, res) 
   if (!req.file) return res.status(400).json({ error: "Menu item image is required" });
 
   const db = await getDb();
-  if (!isPremiumActive(req.user) && (await countActive(db, req.userId)) >= FREE_ACTIVE_ITEM_LIMIT) {
-    return freeLimitResponse(res);
-  }
 
   const imageUrl = await uploadToImgBB(req.file);
   const now = new Date();
@@ -103,9 +100,9 @@ router.patch("/menu/:id", asyncHandler(async (req, res) => {
   if (req.body.category && CATEGORIES.includes(req.body.category)) { updates.category = req.body.category; importantChange = true; }
   if (req.body.price !== undefined && Number(req.body.price) > 0) { updates.price = Number(req.body.price); importantChange = true; }
   if (typeof req.body.isActive === "boolean") {
-    if (req.body.isActive && !isPremiumActive(req.user)
-      && (await countActive(db, req.userId, item._id)) >= FREE_ACTIVE_ITEM_LIMIT) {
-      return freeLimitResponse(res);
+    // Activating a pizza is creation-equivalent visibility: Premium only.
+    if (req.body.isActive && !isPremiumActive(req.user)) {
+      return premiumRequiredResponse(res);
     }
     updates.isActive = req.body.isActive;
   }
