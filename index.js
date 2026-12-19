@@ -41,6 +41,10 @@ app.use(
   rateLimit({ windowMs: 15 * 60 * 1000, max: 300, standardHeaders: true, legacyHeaders: false }),
 );
 
+app.get("/", (_req, res) => {
+  res.json({ status: "ok", service: "PizzaHub API", health: "/health" });
+});
+
 app.get("/health", async (_req, res) => {
   try {
     const db = await getDb();
