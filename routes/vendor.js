@@ -7,12 +7,12 @@ import { imageUpload, uploadToImgBB } from "../lib/imgbb.js";
 const router = Router();
 router.use(authenticateJWT, requireVendor);
 
-// Free vendors may not add pizzas at all (limit is exactly zero). The backend
-// is the final authority — this check runs on the authenticated user only.
-function premiumRequiredResponse(res) {
+const FREE_PLAN_ACTIVE_LIMIT = 3;
+
+function freeLimitReachedResponse(res) {
   return res.status(403).json({
-    error: "Premium is required to add pizzas. Upgrade to Lifetime Premium (one-time payment) to start selling.",
-    code: "PREMIUM_REQUIRED",
+    error: `Free plan is limited to ${FREE_PLAN_ACTIVE_LIMIT} active menu items. Deactivate an item or upgrade to Lifetime Premium for unlimited items.`,
+    code: "FREE_LIMIT_REACHED",
   });
 }
 
@@ -38,8 +38,6 @@ router.get("/stats", asyncHandler(async (req, res) => {
 }));
 
 router.post("/menu", imageUpload.single("image"), asyncHandler(async (req, res) => {
-  if (!isPremiumActive(req.user)) return premiumRequiredResponse(res);
-
   const { itemName, category, description, price, location } = req.body || {};
   const parsedPrice = Number(price);
   if (!String(itemName || "").trim() || !String(description || "").trim() || !String(location || "").trim()
@@ -50,6 +48,16 @@ router.post("/menu", imageUpload.single("image"), asyncHandler(async (req, res) 
   if (!req.file) return res.status(400).json({ error: "Menu item image is required" });
 
   const db = await getDb();
+
+  if (!isPremiumActive(req.user)) {
+    const activeCount = await db.collection("menuItems").countDocuments({
+      vendorId: req.userId,
+      isActive: true,
+    });
+    if (activeCount >= FREE_PLAN_ACTIVE_LIMIT) {
+      return freeLimitReachedResponse(res);
+    }
+  }
 
   const imageUrl = await uploadToImgBB(req.file);
   const now = new Date();
@@ -100,9 +108,15 @@ router.patch("/menu/:id", asyncHandler(async (req, res) => {
   if (req.body.category && CATEGORIES.includes(req.body.category)) { updates.category = req.body.category; importantChange = true; }
   if (req.body.price !== undefined && Number(req.body.price) > 0) { updates.price = Number(req.body.price); importantChange = true; }
   if (typeof req.body.isActive === "boolean") {
-    // Activating a pizza is creation-equivalent visibility: Premium only.
-    if (req.body.isActive && !isPremiumActive(req.user)) {
-      return premiumRequiredResponse(res);
+    // Only enforce the cap when activating a currently inactive item.
+    if (req.body.isActive && !item.isActive && !isPremiumActive(req.user)) {
+      const activeCount = await db.collection("menuItems").countDocuments({
+        vendorId: req.userId,
+        isActive: true,
+      });
+      if (activeCount >= FREE_PLAN_ACTIVE_LIMIT) {
+        return freeLimitReachedResponse(res);
+      }
     }
     updates.isActive = req.body.isActive;
   }

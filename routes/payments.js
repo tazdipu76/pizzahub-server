@@ -34,8 +34,8 @@ checkoutRouter.post("/checkout", authenticateJWT, requireVendor, async (req, res
       customer_email: req.user.email,
       line_items: [{ price: premiumPriceId(), quantity: 1 }],
       metadata: { vendorId: req.userId, email: req.user.email || "" },
-      success_url: `${origin}/dashboard/vendor?subscription=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${origin}/dashboard/vendor?subscription=cancelled`,
+      success_url: `${origin}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/payment/cancel`,
     });
     res.json({ url: session.url, sessionId: session.id });
   } catch (err) {
