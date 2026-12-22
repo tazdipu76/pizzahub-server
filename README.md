@@ -1,72 +1,237 @@
-# PizzaHub Server
+# PizzaHub — Server
 
-Express API for the PizzaHub pizza ordering & delivery marketplace.
-Better Auth lives **only** in the Next.js client. This server contains no
-Better Auth code: it verifies Better Auth JWTs through JWKS using `jose`,
-then authorizes every request from the MongoDB user record.
+<p align="center">
+  <strong>PizzaHub Express API</strong><br />
+  Backend services for a role-based pizza ordering and delivery marketplace
+</p>
 
-## Run locally
+<p align="center">
+  <a href="https://pizzahub-client-swart.vercel.app/"><strong>🚀 View Live Website</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/tazdipu76/pizzahub-client">Client Repository</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/tazdipu76/pizzahub-server">Server Repository</a>
+</p>
 
-```bash
-cp .env.example .env   # fill in values
-npm install
-npm run dev            # nodemon, port 8000 by default
-npm start              # production
-node scripts/smoke.mjs # health / menu / auth-rejection checks
-```
+---
 
-## Environment variables
+## Overview
 
-See `.env.example`: `MONGODB_URI`, `MONGODB_DATABASE`, `CLIENT_URL`,
-`FRONTEND_URL`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`,
-`AUTH_JWT_ALGORITHM`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
-`STRIPE_PRICE_ID`, `IMGBB_API_KEY`, `PORT`, `NODE_ENV`.
+PizzaHub Server is the Express API for the PizzaHub marketplace. Authentication is handled by Better Auth in the separate Next.js client. This server verifies Better Auth JWTs through the JWKS endpoint using `jose`, then authorizes requests using the corresponding MongoDB user record.
 
-## Authentication (JWT/JWKS)
+The backend is responsible for marketplace business logic, data access, role and ownership checks, image uploads, and Stripe payment processing.
 
-1. User signs in via Better Auth in Next.js (`/api/auth/*`).
-2. Frontend calls `authClient.token()` (JWT Client Plugin) and sends
-   `Authorization: Bearer <JWT>` to this API.
-3. `lib/auth.js` verifies signature, issuer, audience, expiry and algorithm
-   (EdDSA by default) with `createRemoteJWKSet` + `jwtVerify` from `jose`.
-4. The `sub` claim is looked up in the Better Auth `user` collection;
-   blocked users are rejected; role/subscription come from MongoDB only.
+## Features
 
-Middleware: `authenticateJWT`, `requireCustomer`, `requireVendor`,
-`requireAdmin`, `requirePremium` (in `routes/users.js` profile APIs the
-role/subscription/block fields can never be self-edited).
+- Public menu API with search, filters, sorting, and pagination.
+- Customer order creation, history, and pending-order cancellation.
+- Vendor menu CRUD and image upload through ImgBB.
+- Vendor order management.
+- Admin user management and menu moderation.
+- Reviews and ratings.
+- Customer favorites/wishlist.
+- Stripe Checkout for vendor Premium upgrades.
+- Stripe webhook signature verification and idempotent event handling.
+- JWT authentication and role-based authorization.
+- Request validation and resource ownership checks.
 
-## API groups
+## Technology Stack
+
+| Package / Technology | Purpose |
+|---|---|
+| Express 5 | HTTP API framework |
+| MongoDB | Database |
+| `jose` | JWT verification through JWKS |
+| Stripe | Checkout and webhook integration |
+| CORS | Cross-origin request configuration |
+| `express-rate-limit` | Request rate limiting |
+| Multer | Multipart upload handling |
+| dotenv | Environment variable loading |
+| Nodemon | Development auto-restart |
+
+## API Groups
 
 | Group | Endpoints |
 |---|---|
-| Public menu | `GET /api/menu` (search, category, location, sort=price_asc\|price_desc\|newest, featured=true, page, limit), `GET /api/menu/:id` |
-| Users/profile | `GET/PATCH /api/users/me`, `GET /api/users/admin/list`, `GET /api/users/admin/:id`, `PATCH /api/users/admin/:id/block` |
-| Vendor | `GET /api/vendor/stats`, `POST/GET/PATCH/DELETE /api/vendor/menu[/:id]` (ImgBB upload, free-plan limit of 3 active items), `GET /api/vendor/orders`, `PATCH /api/vendor/orders/:id/status` |
+| Public menu | `GET /api/menu`, `GET /api/menu/:id` |
+| Users and profile | `GET/PATCH /api/users/me`, `GET /api/users/admin/list`, `GET /api/users/admin/:id`, `PATCH /api/users/admin/:id/block` |
+| Vendor | `GET /api/vendor/stats`, `POST/GET/PATCH/DELETE /api/vendor/menu[/:id]`, `GET /api/vendor/orders`, `PATCH /api/vendor/orders/:id/status` |
 | Customer orders | `POST /api/orders`, `GET /api/orders/my`, `PATCH /api/orders/:id/cancel` |
-| Admin | `GET /api/admin/overview`, `GET /api/admin/menu`, `PATCH /api/admin/menu/:id/status`, `DELETE /api/admin/menu/:id`, `GET /api/admin/orders`, `GET /api/admin/transactions` (read-only) |
+| Admin | `GET /api/admin/overview`, `GET /api/admin/menu`, `PATCH /api/admin/menu/:id/status`, `DELETE /api/admin/menu/:id`, `GET /api/admin/orders`, `GET /api/admin/transactions` |
 | Payments | `POST /api/vendor/subscription/checkout`, `GET /api/vendor/subscription`, `POST /webhooks/stripe` |
-| Uploads/reviews/favorites | `POST /api/uploads/image`, `GET/POST /api/reviews`, `GET /api/favorites`, `POST /api/favorites/:itemId` |
+| Uploads, reviews, favorites | `POST /api/uploads/image`, `GET/POST /api/reviews`, `GET /api/favorites`, `POST /api/favorites/:itemId` |
 
-## Stripe subscription flow
+## Authentication and Authorization
 
-Premium uses Stripe Checkout in `subscription` mode with the assignment
-Price ID `price_1Uo1giKAYpLLu7v5C56JfbRr`. The webhook endpoint verifies the
-signature with `STRIPE_WEBHOOK_SECRET`, is idempotent via the unique
-`stripeEventId` index on `transactions`, and only then sets
-`subscriptionPlan: "premium"` + `subscriptionExpiresAt` (+30 days).
-`customer.subscription.deleted` downgrades to free. Customers never use
-Stripe for pizza orders.
+The authentication flow is:
+
+1. The user signs in through Better Auth in the Next.js client.
+2. The frontend calls `authClient.token()` to obtain a JWT.
+3. The frontend sends the token to this API using `Authorization: Bearer <JWT>`.
+4. `lib/auth.js` verifies the token using `createRemoteJWKSet` and `jwtVerify` from `jose`.
+5. The JWT `sub` is used to find the corresponding user in the MongoDB `user` collection.
+6. Blocked users are rejected. Role and subscription information are read from MongoDB, not trusted from frontend input.
+
+The authentication middleware includes:
+
+- `authenticateJWT`
+- `requireCustomer`
+- `requireVendor`
+- `requireAdmin`
+- `requirePremium`
+
+Missing or invalid tokens return `401 Unauthorized`. Authenticated users who lack the required role or resource ownership return `403 Forbidden`.
+
+Protected handlers also verify resource ownership before updates or deletions.
+
+## Menu Search, Filtering, and Sorting
+
+`GET /api/menu` supports the following query parameters:
+
+| Parameter | Purpose |
+|---|---|
+| `search` | Search menu item names |
+| `category` | Filter by category |
+| `location` | Filter by location |
+| `sort` | `newest`, `price_asc`, or `price_desc` |
+| `featured` | Request featured results |
+| `page` | Pagination page |
+| `limit` | Number of results per page |
+
+The menu route returns only approved and active items. Search and filtering are handled server-side, and results are paginated.
+
+Sort mappings:
+
+- `price_asc` → `{ price: 1 }`
+- `price_desc` → `{ price: -1 }`
+- `newest` → `{ createdAt: -1 }`
+
+## Stripe Payment Flow
+
+Vendors can use Stripe Checkout to upgrade to Premium. The backend uses the configured Stripe Price ID and processes Stripe webhook events.
+
+Payment security includes:
+
+- Webhook signature verification using `STRIPE_WEBHOOK_SECRET`.
+- Idempotent event processing using the unique `stripeEventId` index on transactions.
+- Vendor ownership verification through checkout session metadata.
+- Premium activation only after trusted server-side webhook/session verification.
+- Subscription changes and expiration handled through Stripe webhook events.
+
+The documented server behavior sets Premium access and an expiration timestamp 30 days ahead. The `customer.subscription.deleted` event downgrades the vendor to the Free plan.
+
+Customers do not pay for pizza orders through Stripe; they pay the vendor on delivery.
+
+For testing, use Stripe's test card `4242 4242 4242 4242`, any future expiration date, and any CVC.
 
 ## MongoDB
 
-One `MongoClient` singleton (`lib/db.js`) with a cached connect promise that
-is cleared only on failure; closed only on graceful shutdown. Collections:
-Better Auth `user/session/account/jwks`, plus `menuItems`, `orders`,
-`transactions`, `reviews`. Indexes are ensured at startup.
+The server uses a shared `MongoClient` instance. The connection promise is cached and cleared on failure; the client is closed only during graceful shutdown.
 
-## Seed demo menu
+Collections documented for the application:
+
+- Better Auth: `user`, `session`, `account`, `jwks`
+- Marketplace: `menuItems`, `orders`, `transactions`, `reviews`
+
+Indexes are ensured during startup.
+
+## Environment Variables
+
+Create a `.env` file in the server project root. Do not commit it to Git.
+
+| Variable | Description | Required |
+|---|---|---|
+| `PORT` | Server port; defaults to `8000` | No |
+| `NODE_ENV` | `development` or `production` | No |
+| `MONGODB_URI` | MongoDB connection string | Yes |
+| `MONGODB_DATABASE` | MongoDB database name | Yes |
+| `CLIENT_URL` | Deployed or local Next.js client origin | Yes |
+| `FRONTEND_URL` | Frontend origin used for CORS | Yes |
+| `AUTH_JWKS_URL` | Better Auth JWKS endpoint | Yes |
+| `AUTH_ISSUER` | Expected JWT issuer | Yes |
+| `AUTH_AUDIENCE` | Expected JWT audience | Yes |
+| `AUTH_JWT_ALGORITHM` | JWT algorithm, e.g. `EdDSA` | Yes |
+| `STRIPE_SECRET_KEY` | Stripe secret key | Yes |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret | Yes |
+| `STRIPE_PRICE_ID` | Stripe Premium Price ID | Yes |
+| `IMGBB_API_KEY` | ImgBB API key | Yes |
+
+> **Security:** Keep `.env`, Stripe secret keys, webhook secrets, MongoDB credentials, and ImgBB API keys out of source control.
+
+## Getting Started
+
+### Prerequisites
+- Node.js and npm
+- MongoDB database
+- Client application configured with Better Auth
+
+### 1. Clone the repository
 
 ```bash
-SEED_VENDOR_ID=<vendor user _id> node scripts/seed-menu.mjs
+git clone https://github.com/tazdipu76/pizzahub-server.git
+cd pizzahub-server
 ```
+
+### 2. Install dependencies
+
+```bash
+npm install
+```
+
+### 3. Configure environment variables
+
+Create `.env` using the variable reference above and provide the correct values for your environment.
+
+### 4. Run in development
+
+```bash
+npm run dev
+```
+
+The server uses port `8000` by default.
+
+### 5. Run in production
+
+```bash
+npm start
+```
+
+### 6. Run smoke checks
+
+```bash
+node scripts/smoke.mjs
+```
+
+## Seed Demo Menu
+
+To seed menu items for a vendor, provide the vendor's MongoDB user ID:
+
+```bash
+SEED_VENDOR_ID=<vendor-user-id> node scripts/seed-menu.mjs
+```
+
+## Deployment
+
+Deploy the Express server to a Node.js hosting provider or a supported serverless platform. Configure all required environment variables in the hosting provider.
+
+The Stripe webhook must be publicly reachable at:
+
+```text
+https://<your-server-domain>/webhooks/stripe
+```
+
+Set `AUTH_JWKS_URL` to the deployed client's Better Auth JWKS endpoint and configure `CLIENT_URL` and `FRONTEND_URL` with the correct frontend origin.
+
+After deployment, verify:
+- The API is reachable.
+- CORS allows the deployed client origin.
+- The Better Auth JWKS endpoint is reachable by the server.
+- Protected endpoints reject missing or invalid JWTs.
+- Stripe webhook signature verification succeeds.
+- Production routes do not return unexpected 404 or 504 errors.
+
+## Project Links
+
+- **Live website:** https://pizzahub-client-swart.vercel.app/
+- **Client repository:** https://github.com/tazdipu76/pizzahub-client
+- **Server repository:** https://github.com/tazdipu76/pizzahub-server
