@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { authenticateJWT, requireAdmin } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, escapeRegex, parseObjectId } from "../lib/helpers.js";
+import { asyncHandler, escapeRegex, parseObjectId, userFilter } from "../lib/helpers.js";
 import { vendorInfo } from "./users.js";
 
 const router = Router();
@@ -9,17 +9,20 @@ router.use(authenticateJWT, requireAdmin);
 
 router.get("/overview", asyncHandler(async (req, res) => {
   const db = await getDb();
-  const [totalUsers, totalVendors, totalCustomers, totalAdmins, totalMenuItems, pendingMenuItems, totalOrders, totalTransactions] = await Promise.all([
+  const [totalUsers, totalVendors, totalCustomers, totalAdmins, totalPremiumVendors, totalMenuItems, pendingMenuItems, totalOrders, pendingOrders, completedOrders, totalTransactions] = await Promise.all([
     db.collection("user").countDocuments(),
     db.collection("user").countDocuments({ role: "vendor" }),
     db.collection("user").countDocuments({ role: "customer" }),
     db.collection("user").countDocuments({ role: "admin" }),
+    db.collection("user").countDocuments({ role: "vendor", subscriptionPlan: "premium" }),
     db.collection("menuItems").countDocuments(),
     db.collection("menuItems").countDocuments({ status: "pending" }),
     db.collection("orders").countDocuments(),
+    db.collection("orders").countDocuments({ status: "pending" }),
+    db.collection("orders").countDocuments({ status: "accepted" }),
     db.collection("transactions").countDocuments(),
   ]);
-  res.json({ totalUsers, totalVendors, totalCustomers, totalAdmins, totalMenuItems, pendingMenuItems, totalOrders, totalTransactions });
+  res.json({ totalUsers, totalVendors, totalCustomers, totalAdmins, totalPremiumVendors, totalMenuItems, pendingMenuItems, totalOrders, pendingOrders, completedOrders, totalTransactions });
 }));
 
 router.get("/menu", asyncHandler(async (req, res) => {
@@ -29,7 +32,17 @@ router.get("/menu", asyncHandler(async (req, res) => {
   if (req.query.search) query.itemName = { $regex: escapeRegex(req.query.search), $options: "i" };
   const items = await db.collection("menuItems").find(query).sort({ createdAt: -1 }).toArray();
   const enriched = [];
-  for (const item of items) enriched.push({ ...item, vendor: await vendorInfo(db, item.vendorId) });
+  for (const item of items) {
+    const vendor = await vendorInfo(db, item.vendorId);
+    // Admin-only enrichment: include email for the approvals table. (The
+    // shared vendorInfo intentionally omits email from public menu APIs.)
+    let email;
+    if (vendor) {
+      const owner = await db.collection("user").findOne(userFilter(item.vendorId));
+      email = owner?.email;
+    }
+    enriched.push({ ...item, vendor: vendor ? { ...vendor, email } : null });
+  }
   res.json({ items: enriched });
 }));
 
