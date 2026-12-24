@@ -11,7 +11,7 @@ const FREE_PLAN_ACTIVE_LIMIT = 3;
 
 function freeLimitReachedResponse(res) {
   return res.status(403).json({
-    error: `Free plan is limited to ${FREE_PLAN_ACTIVE_LIMIT} active menu items. Deactivate an item or upgrade to Lifetime Premium for unlimited items.`,
+    error: `Free plan is limited to ${FREE_PLAN_ACTIVE_LIMIT} active menu items. Deactivate an item or upgrade to Premium for unlimited items.`,
     code: "FREE_LIMIT_REACHED",
   });
 }

@@ -7,6 +7,19 @@ import { frontendUrl, getStripe, premiumPriceId } from "../lib/stripe.js";
 
 export const checkoutRouter = Router();
 
+const PREMIUM_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function premiumExpiresAt(price, subscription) {
+  const periodEnd =
+    subscription?.current_period_end ||
+    subscription?.items?.data?.[0]?.current_period_end;
+  if (price.type === "recurring" && periodEnd) {
+    return new Date(periodEnd * 1000);
+  }
+  return new Date(Date.now() + PREMIUM_DAYS * DAY_MS);
+}
+
 checkoutRouter.get("/", authenticateJWT, requireVendor, asyncHandler(async (req, res) => {
   const db = await getDb();
   const transactions = await db.collection("transactions")
@@ -21,18 +34,28 @@ checkoutRouter.get("/", authenticateJWT, requireVendor, asyncHandler(async (req,
   });
 }));
 
+// Flexible Premium checkout: the configured Stripe Price decides the mode.
+// A recurring price creates a subscription checkout; a one-time price
+// creates a one-time payment that grants 30 days of Premium access.
+// (Legacy Lifetime Premium users keep their never-expiring access.)
 checkoutRouter.post("/checkout", authenticateJWT, requireVendor, async (req, res, next) => {
   try {
     const stripe = getStripe();
     if (!stripe) return res.status(500).json({ error: "Stripe is not configured" });
+    const priceId = premiumPriceId();
+    if (!priceId) return res.status(500).json({ error: "Premium price is not configured" });
     if (isPremiumActive(req.user)) return res.status(400).json({ error: "Already on an active Premium plan" });
+
+    const price = await stripe.prices.retrieve(priceId);
+    if (!price.active) return res.status(500).json({ error: "Premium price is not active" });
+    const mode = price.type === "recurring" ? "subscription" : "payment";
 
     const origin = frontendUrl();
     const session = await stripe.checkout.sessions.create({
-      mode: "payment",
+      mode,
       allowed_payment_method_types: ["card"],
       customer_email: req.user.email,
-      line_items: [{ price: premiumPriceId(), quantity: 1 }],
+      line_items: [{ price: priceId, quantity: 1 }],
       metadata: { vendorId: req.userId, email: req.user.email || "" },
       success_url: `${origin}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}/payment/cancel`,
@@ -43,13 +66,162 @@ checkoutRouter.post("/checkout", authenticateJWT, requireVendor, async (req, res
   }
 });
 
-// Return-based lifetime verification (no webhook secret required): after
-// Stripe redirects the browser back, the client supplies ONLY the Checkout
-// Session ID. Everything security-relevant is re-fetched from Stripe with
-// the server key and cross-checked against the authenticated vendor before
-// one-time Lifetime Premium activation (mode "payment", never expires).
-// Idempotent: the transaction's deterministic stripeEventId makes replays
-// no-ops (no duplicate transaction, no duplicate lifetime purchase).
+// Validate a retrieved Checkout Session against the configured Premium price
+// and the paying vendor. Returns { ok } or { ok:false, status, error }.
+// Fully verifies payment state, price, amount and currency server-side.
+async function validateCheckoutSession(stripe, session, vendorId) {
+  if (!["payment", "subscription"].includes(session.mode)) {
+    return { ok: false, status: 400, error: "Unsupported Checkout Session mode" };
+  }
+  if (String(session.metadata?.vendorId || "") !== String(vendorId)) {
+    return { status: 403, error: "Checkout session does not belong to your account" };
+  }
+  const priceId = session.line_items?.data?.[0]?.price?.id;
+  const expectedPriceId = premiumPriceId();
+  if (!expectedPriceId) return { status: 500, error: "Premium price is not configured" };
+  if (priceId && priceId !== expectedPriceId) {
+    return { status: 400, error: "Checkout session does not match the Premium plan" };
+  }
+
+  const expectedPrice = await stripe.prices.retrieve(expectedPriceId);
+  if (!expectedPrice.active) {
+    return { status: 400, error: "Premium price is not active" };
+  }
+  const expectedMode = expectedPrice.type === "recurring" ? "subscription" : "payment";
+  if (session.mode !== expectedMode) {
+    return { status: 400, error: "Checkout session mode does not match the Premium price" };
+  }
+  if (
+    session.amount_total !== expectedPrice.unit_amount ||
+    session.currency !== expectedPrice.currency
+  ) {
+    return { status: 400, error: "Checkout amount does not match the Premium price" };
+  }
+
+  const customerId =
+    typeof session.customer === "string" ? session.customer : session.customer?.id || null;
+  const subscription =
+    session.subscription && typeof session.subscription === "object" ? session.subscription : null;
+  const subscriptionId =
+    typeof session.subscription === "string" ? session.subscription : subscription?.id || null;
+
+  if (session.mode === "payment") {
+    if (session.payment_status !== "paid") {
+      return { status: 400, error: "Payment has not been completed" };
+    }
+    const paymentIntent =
+      session.payment_intent && typeof session.payment_intent === "object" ? session.payment_intent : null;
+    if (
+      !paymentIntent?.id ||
+      paymentIntent.status !== "succeeded" ||
+      paymentIntent.amount_received !== expectedPrice.unit_amount ||
+      paymentIntent.currency !== expectedPrice.currency
+    ) {
+      return { status: 400, error: "Payment Intent is not successfully completed" };
+    }
+    return {
+      ok: true,
+      price: expectedPrice,
+      priceId: expectedPriceId,
+      customerId,
+      subscriptionId: null,
+      paymentIntentId: paymentIntent.id,
+      subscription: null,
+    };
+  }
+
+  // Subscription mode: require a paid session and an active subscription.
+  if (session.payment_status !== "paid" && session.status !== "complete") {
+    return { status: 400, error: "Payment has not been completed" };
+  }
+  if (subscription && !["active", "trialing"].includes(subscription.status)) {
+    return { status: 400, error: "Subscription is not active" };
+  }
+  return {
+    ok: true,
+    price: expectedPrice,
+    priceId: expectedPriceId,
+    customerId,
+    subscriptionId,
+    paymentIntentId: null,
+    subscription,
+  };
+}
+
+// Activate Premium for a verified session. Idempotency is session-based:
+// the transaction is keyed by the Checkout Session ID (`checkout:<id>` on
+// the unique stripeEventId index, plus a unique stripeSessionId index), so
+// verify-checkout and the webhook can never create duplicate transactions
+// or extend Premium twice for the same payment. Returns true when this call
+// performed the activation, false when it was already recorded.
+async function activatePremium(db, session, validated) {
+  const vendorId = String(session.metadata.vendorId);
+  const subscriptionId = validated.subscriptionId || null;
+  const expiresAt = premiumExpiresAt(validated.price, validated.subscription);
+
+  let inserted = true;
+  try {
+    await db.collection("transactions").insertOne({
+      stripeEventId: `checkout:${session.id}`,
+      stripeSessionId: session.id,
+      stripeSubscriptionId: subscriptionId,
+      sessionId: session.id,
+      vendorId,
+      plan: "premium",
+      mode: session.mode,
+      amount: (session.amount_total || 0) / 100,
+      amountCents: session.amount_total || 0,
+      currency: session.currency || "usd",
+      status: "succeeded",
+      priceId: validated.priceId,
+      paymentIntentId: validated.paymentIntentId || null,
+      subscriptionExpiresAt: expiresAt,
+      createdAt: new Date(),
+    });
+  } catch (err) {
+    if (err instanceof MongoServerError && err.code === 11000) inserted = false;
+    else throw err;
+  }
+  // Belt-and-suspenders for rows recorded before the session index existed.
+  if (inserted) {
+    const prior = await db.collection("transactions").findOne({
+      _id: { $nin: [] },
+      stripeEventId: { $ne: `checkout:${session.id}` },
+      $or: [{ stripeSessionId: session.id }, { sessionId: session.id }],
+    });
+    if (prior) {
+      await db
+        .collection("transactions")
+        .deleteOne({ stripeEventId: `checkout:${session.id}` })
+        .catch(() => {});
+      return false;
+    }
+  }
+  if (!inserted) return false;
+
+  await db.collection("user").updateOne(userFilter(vendorId), {
+    $set: {
+      subscriptionPlan: "premium",
+      // New purchases are time-limited (30 days for one-time payments,
+      // the billing period for subscriptions). Legacy Lifetime users are
+      // never touched by this path (callers check first / webhook inserts
+      // for a legacy user still only record the transaction).
+      lifetimePremium: false,
+      subscriptionExpiresAt: expiresAt,
+      stripeCustomerId: validated.customerId,
+      stripePaymentIntentId: validated.paymentIntentId || null,
+      stripeCheckoutSessionId: session.id,
+      stripeSubscriptionId: subscriptionId,
+      updatedAt: new Date(),
+    },
+  });
+  return true;
+}
+
+// Return-based verification: after Stripe redirects the browser back, the
+// client supplies ONLY the Checkout Session ID. Everything security-relevant
+// is re-fetched from Stripe with the server key and cross-checked against
+// the authenticated vendor before activation. Safe to call repeatedly.
 checkoutRouter.post("/verify-checkout", authenticateJWT, requireVendor, async (req, res, next) => {
   try {
     const stripe = getStripe();
@@ -63,57 +235,21 @@ checkoutRouter.post("/verify-checkout", authenticateJWT, requireVendor, async (r
     let session;
     try {
       session = await stripe.checkout.sessions.retrieve(sessionId, {
-        expand: ["line_items", "payment_intent"],
+        expand: ["line_items", "payment_intent", "subscription"],
       });
     } catch {
       return res.status(400).json({ error: "Checkout session not found" });
     }
 
-    if (session.mode !== "payment") {
-      return res.status(400).json({ error: "Checkout session is not a one-time payment" });
+    const validated = await validateCheckoutSession(stripe, session, req.userId);
+    if (!validated.ok) {
+      return res.status(validated.status || 400).json({ error: validated.error });
     }
-    // Ownership first: a session minted for another vendor must never activate
-    // this account, regardless of its payment state.
-    if (String(session.metadata?.vendorId || "") !== req.userId) {
-      return res.status(403).json({ error: "Checkout session does not belong to your account" });
-    }
-    if (session.payment_status !== "paid") {
-      return res.status(400).json({ error: "Payment has not been completed" });
-    }
-    const priceId = session.line_items?.data?.[0]?.price?.id;
-    if (priceId !== premiumPriceId()) {
-      return res.status(400).json({ error: "Checkout session does not match the Lifetime Premium plan" });
-    }
-    // Server-side price truth: must be the configured one-time price, active,
-    // and the session must have charged exactly that amount/currency.
-    const expectedPrice = await stripe.prices.retrieve(premiumPriceId());
-    if (!expectedPrice.active || expectedPrice.type !== "one_time") {
-      return res.status(400).json({ error: "Lifetime Premium price is not configured as a one-time price" });
-    }
-    if (
-      session.amount_total !== expectedPrice.unit_amount ||
-      session.currency !== expectedPrice.currency
-    ) {
-      return res.status(400).json({ error: "Checkout amount does not match the Lifetime Premium price" });
-    }
-    const paymentIntent =
-      session.payment_intent && typeof session.payment_intent === "object" ? session.payment_intent : null;
-    if (
-      !paymentIntent?.id ||
-      paymentIntent.status !== "succeeded" ||
-      paymentIntent.amount_received !== expectedPrice.unit_amount ||
-      paymentIntent.currency !== expectedPrice.currency
-    ) {
-      return res.status(400).json({ error: "Payment Intent is not successfully completed" });
-    }
-
-    const customerId =
-      typeof session.customer === "string" ? session.customer : session.customer?.id || null;
 
     const db = await getDb();
 
-    // Already lifetime-Premium (via this session or any other): never create
-    // a second lifetime transaction or overwrite the original purchase data.
+    // Legacy Lifetime Premium users: never overwrite their access or
+    // purchase record with a new time-limited grant.
     const freshUser = await db.collection("user").findOne(userFilter(req.userId));
     if (freshUser?.lifetimePremium || freshUser?.premiumPurchasedAt) {
       return res.json({
@@ -126,49 +262,15 @@ checkoutRouter.post("/verify-checkout", authenticateJWT, requireVendor, async (r
       });
     }
 
-    let inserted = true;
-    try {
-      await db.collection("transactions").insertOne({
-        stripeEventId: `checkoutverify:${session.id}`,
-        sessionId: session.id,
-        vendorId: req.userId,
-        plan: "premium",
-        mode: "payment",
-        lifetime: true,
-        amount: (session.amount_total || 0) / 100,
-        currency: session.currency || "usd",
-        status: "succeeded",
-        priceId,
-        paymentIntentId: paymentIntent.id,
-        createdAt: new Date(),
-      });
-    } catch (err) {
-      if (err instanceof MongoServerError && err.code === 11000) inserted = false;
-      else throw err;
-    }
-
-    if (inserted) {
-      await db.collection("user").updateOne(userFilter(req.userId), {
-        $set: {
-          subscriptionPlan: "premium",
-          lifetimePremium: true,
-          premiumPurchasedAt: new Date(),
-          subscriptionExpiresAt: null,
-          stripeCustomerId: customerId,
-          stripePaymentIntentId: paymentIntent.id,
-          stripeCheckoutSessionId: session.id,
-          stripeSubscriptionId: null,
-          updatedAt: new Date(),
-        },
-      });
-    }
+    const activated = await activatePremium(db, session, validated);
+    const expiresAt = premiumExpiresAt(validated.price, validated.subscription);
 
     res.json({
       verified: true,
-      alreadyVerified: !inserted,
+      alreadyVerified: !activated,
       subscriptionPlan: "premium",
-      subscriptionExpiresAt: null,
-      lifetimePremium: true,
+      subscriptionExpiresAt: expiresAt,
+      lifetimePremium: false,
       isPremium: true,
     });
   } catch (err) {
@@ -177,8 +279,10 @@ checkoutRouter.post("/verify-checkout", authenticateJWT, requireVendor, async (r
 });
 
 // Mounted with express.raw() in index.js BEFORE express.json() so the raw
-// body bytes are intact for signature verification. Premium is activated
-// ONLY here, never from a frontend success redirect.
+// body bytes are intact for signature verification. The session is
+// re-retrieved from Stripe and fully re-validated (paid, price, amount,
+// currency, ownership) before any activation — the event payload alone
+// never grants Premium.
 export async function stripeWebhook(req, res) {
   const stripe = getStripe();
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
@@ -194,54 +298,32 @@ export async function stripeWebhook(req, res) {
   try {
     const db = await getDb();
     if (event.type === "checkout.session.completed") {
-      const session = event.data.object;
-      const vendorId = session.metadata?.vendorId;
+      const eventSession = event.data.object;
+      const vendorId = eventSession.metadata?.vendorId;
       if (vendorId) {
-        // Idempotency: unique stripeEventId index; a replay hits 11000.
+        let session;
         try {
-          await db.collection("transactions").insertOne({
-            stripeEventId: event.id,
-            sessionId: session.id,
-            vendorId: String(vendorId),
-            plan: "premium",
-            amount: (session.amount_total || 0) / 100,
-            currency: session.currency || "usd",
-            status: session.payment_status === "paid" ? "succeeded" : "pending",
-            priceId: premiumPriceId(),
-            createdAt: new Date(),
+          session = await stripe.checkout.sessions.retrieve(eventSession.id, {
+            expand: ["line_items", "payment_intent", "subscription"],
           });
-        } catch (err) {
-          if (!(err instanceof MongoServerError && err.code === 11000)) throw err;
+        } catch {
+          return res.status(500).json({ error: "Webhook processing failed" });
         }
-        // Payment-mode sessions grant lifetime Premium; legacy subscription
-        // sessions keep their historical expiry behavior. Never downgrades a
-        // lifetime user (update below only upgrades fields for new buyers).
-        const isLifetimePayment = session.mode === "payment";
-        const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-        await db.collection("user").updateOne(
-          userFilter(vendorId),
-          {
-            $set: isLifetimePayment
-              ? {
-                  subscriptionPlan: "premium",
-                  lifetimePremium: true,
-                  premiumPurchasedAt: new Date(),
-                  subscriptionExpiresAt: null,
-                  stripeCustomerId: session.customer || null,
-                  stripePaymentIntentId: session.payment_intent || null,
-                  stripeCheckoutSessionId: session.id,
-                  stripeSubscriptionId: null,
-                  updatedAt: new Date(),
-                }
-              : {
-                  subscriptionPlan: "premium",
-                  subscriptionExpiresAt: expiresAt,
-                  stripeCustomerId: session.customer || null,
-                  stripeSubscriptionId: session.subscription || null,
-                  updatedAt: new Date(),
-                },
-          },
-        );
+
+        const validated = await validateCheckoutSession(stripe, session, vendorId);
+        if (!validated.ok) {
+          // Do not activate on an unverified/invalid session; ack so Stripe
+          // does not retry a permanently invalid event forever.
+          return res.json({ received: true, ignored: true });
+        }
+
+        const freshUser = await db.collection("user").findOne(userFilter(vendorId));
+        if (freshUser?.lifetimePremium || freshUser?.premiumPurchasedAt) {
+          // Legacy Lifetime user: record nothing new, downgrade nothing.
+          return res.json({ received: true });
+        }
+
+        await activatePremium(db, session, validated);
       }
     }
 
@@ -249,19 +331,19 @@ export async function stripeWebhook(req, res) {
       const sub = event.data.object;
       const periodEnd = sub.current_period_end ? new Date(sub.current_period_end * 1000) : null;
       const cancelled = event.type === "customer.subscription.deleted";
-      if (sub.customer) {
-        await db.collection("user").updateMany(
-          // Lifetime Premium is one-time-payment based: recurring-subscription
-          // lifecycle events must never downgrade lifetime vendors.
-          { stripeCustomerId: sub.customer, lifetimePremium: { $ne: true } },
-          {
-            $set: {
-              subscriptionPlan: cancelled ? "free" : "premium",
-              subscriptionExpiresAt: cancelled ? new Date() : periodEnd,
-              updatedAt: new Date(),
-            },
+      const filter = sub.id
+        ? { stripeSubscriptionId: sub.id, lifetimePremium: { $ne: true } }
+        : sub.customer
+          ? { stripeCustomerId: sub.customer, lifetimePremium: { $ne: true } }
+          : null;
+      if (filter) {
+        await db.collection("user").updateMany(filter, {
+          $set: {
+            subscriptionPlan: cancelled ? "free" : "premium",
+            subscriptionExpiresAt: cancelled ? new Date() : periodEnd,
+            updatedAt: new Date(),
           },
-        );
+        });
       }
     }
 

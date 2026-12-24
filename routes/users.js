@@ -1,7 +1,8 @@
 import { Router } from "express";
+import { ObjectId } from "mongodb";
 import { authenticateJWT, requireAdmin } from "../lib/auth.js";
 import { getDb } from "../lib/db.js";
-import { asyncHandler, escapeRegex, normalizeUser, pagination, pageMeta, userFilter } from "../lib/helpers.js";
+import { asyncHandler, escapeRegex, isPremiumActive, normalizeUser, pagination, pageMeta, userFilter } from "../lib/helpers.js";
 
 const router = Router();
 
@@ -9,13 +10,14 @@ export async function vendorInfo(db, vendorId) {
   if (!vendorId) return null;
   const u = await db.collection("user").findOne(userFilter(vendorId));
   if (!u) return null;
-  const exp = u.subscriptionExpiresAt ? new Date(u.subscriptionExpiresAt) : null;
   return {
     id: String(u._id),
     name: u.name || "",
     businessName: u.businessName || "",
     image: u.image || "",
-    isPremium: u.subscriptionPlan === "premium" && (!exp || exp > new Date()),
+    // Computed from current subscription state (incl. legacy Lifetime), so
+    // featured ordering never relies on a stale per-item snapshot.
+    isPremium: isPremiumActive(u),
   };
 }
 
@@ -72,6 +74,18 @@ router.patch("/admin/:id/block", authenticateJWT, requireAdmin, asyncHandler(asy
     { $set: { isBlocked, updatedAt: new Date() } },
   );
   if (!r.matchedCount) return res.status(404).json({ error: "User not found" });
+  if (isBlocked) {
+    // Invalidate existing Better Auth sessions (both id representations)
+    // so a blocked user cannot keep using an already-issued session.
+    const targetId = String(req.params.id);
+    const userIdValues = ObjectId.isValid(targetId)
+      ? [targetId, new ObjectId(targetId)]
+      : [targetId];
+    await db
+      .collection("session")
+      .deleteMany({ userId: { $in: userIdValues } })
+      .catch(() => {});
+  }
   res.json({ message: isBlocked ? "User blocked" : "User unblocked" });
 }));
 

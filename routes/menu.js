@@ -24,11 +24,28 @@ router.get("/", asyncHandler(async (req, res) => {
   if (req.query.category && req.query.category !== "all") query.category = String(req.query.category);
   if (req.query.location) query.location = { $regex: escapeRegex(req.query.location), $options: "i" };
 
+  // Featured placement is dynamic: premium vendors first (computed from the
+  // vendor's current subscription, not the item's stale isVendorPremium
+  // snapshot), then newest. Requires enriching before slicing the page.
+  if (req.query.featured === "true") {
+    const all = await db.collection("menuItems").find(query).sort({ createdAt: -1 }).toArray();
+    const enriched = await enrich(db, all);
+    enriched.sort((a, b) => {
+      const pa = a.vendor?.isPremium ? 1 : 0;
+      const pb = b.vendor?.isPremium ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+    });
+    const total = enriched.length;
+    return res.json({
+      items: enriched.slice(skip, skip + limit),
+      ...pageMeta(total, page, limit),
+    });
+  }
+
   let sort = { createdAt: -1 };
   if (req.query.sort === "price_asc") sort = { price: 1 };
   else if (req.query.sort === "price_desc") sort = { price: -1 };
-  // Featured placement: premium vendors first, then newest.
-  if (req.query.featured === "true") sort = { isVendorPremium: -1, createdAt: -1 };
 
   const total = await db.collection("menuItems").countDocuments(query);
   const items = await db.collection("menuItems").find(query).sort(sort).skip(skip).limit(limit).toArray();

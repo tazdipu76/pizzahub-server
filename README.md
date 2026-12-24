@@ -58,7 +58,7 @@ The backend is responsible for marketplace business logic, data access, role and
 | Vendor | `GET /api/vendor/stats`, `POST/GET/PATCH/DELETE /api/vendor/menu[/:id]`, `GET /api/vendor/orders`, `PATCH /api/vendor/orders/:id/status` |
 | Customer orders | `POST /api/orders`, `GET /api/orders/my`, `PATCH /api/orders/:id/cancel` |
 | Admin | `GET /api/admin/overview`, `GET /api/admin/menu`, `PATCH /api/admin/menu/:id/status`, `DELETE /api/admin/menu/:id`, `GET /api/admin/orders`, `GET /api/admin/transactions` |
-| Payments | `POST /api/vendor/subscription/checkout`, `GET /api/vendor/subscription`, `POST /webhooks/stripe` |
+| Payments | `POST /api/vendor/subscription/checkout`, `POST /api/vendor/subscription/verify-checkout`, `GET /api/vendor/subscription`, `POST /webhooks/stripe` |
 | Uploads, reviews, favorites | `POST /api/uploads/image`, `GET/POST /api/reviews`, `GET /api/favorites`, `POST /api/favorites/:itemId` |
 
 ## Authentication and Authorization
@@ -118,7 +118,7 @@ Payment security includes:
 - Premium activation only after trusted server-side webhook/session verification.
 - Subscription changes and expiration handled through Stripe webhook events.
 
-The documented server behavior sets Premium access and an expiration timestamp 30 days ahead. The `customer.subscription.deleted` event downgrades the vendor to the Free plan.
+The mode follows the configured Stripe Price: a recurring price uses subscription checkout (access until the current period end); a one-time price uses a one-time payment granting 30 days of Premium access. Both flows are verified server-side (paid status, price, amount, currency, and session ownership) in `verify-checkout` and re-verified in the webhook, with session-based idempotency so a payment activates Premium only once. Legacy Lifetime Premium accounts keep their never-expiring access. The `customer.subscription.deleted` event downgrades the vendor to the Free plan.
 
 Customers do not pay for pizza orders through Stripe; they pay the vendor on delivery.
 

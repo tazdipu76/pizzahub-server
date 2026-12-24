@@ -8,11 +8,24 @@ const customerRouter = Router();
 const vendorRouter = Router();
 
 // --- Customer: place order, list own orders, cancel pending -----------------
+function isValidFutureDate(value) {
+  const s = String(value || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const date = new Date(`${s}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime())) return false;
+  const today = new Date();
+  const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  return date.getTime() >= todayUtc;
+}
+
 customerRouter.post("/", authenticateJWT, requireCustomer, asyncHandler(async (req, res) => {
   const { itemId, deliveryDate, deliveryAddress, message = "" } = req.body || {};
   const itemObjectId = parseObjectId(itemId);
   if (!itemObjectId || !deliveryDate || !String(deliveryAddress || "").trim()) {
     return res.status(400).json({ error: "Item, delivery date and address are required" });
+  }
+  if (!isValidFutureDate(deliveryDate)) {
+    return res.status(400).json({ error: "Delivery date must be today or a future date (YYYY-MM-DD)" });
   }
   const db = await getDb();
   // Price/vendor are always read from the trusted menu document, never the body.
@@ -66,7 +79,12 @@ customerRouter.patch("/:id/cancel", authenticateJWT, requireCustomer, asyncHandl
   if (!order) return res.status(404).json({ error: "Order not found" });
   if (String(order.customerId) !== req.userId) return res.status(403).json({ error: "Not your order" });
   if (order.status !== "pending") return res.status(400).json({ error: "Only pending orders can be cancelled" });
-  await db.collection("orders").updateOne({ _id: objectId }, { $set: { status: "cancelled", updatedAt: new Date() } });
+  // Atomic transition: only succeeds if still pending under this customer.
+  const updated = await db.collection("orders").updateOne(
+    { _id: objectId, customerId: req.userId, status: "pending" },
+    { $set: { status: "cancelled", updatedAt: new Date() } },
+  );
+  if (!updated.modifiedCount) return res.status(400).json({ error: "Only pending orders can be cancelled" });
   res.json({ message: "Order cancelled" });
 }));
 
@@ -92,7 +110,13 @@ vendorRouter.patch("/orders/:id/status", authenticateJWT, requireVendor, asyncHa
   if (!order) return res.status(404).json({ error: "Order not found" });
   if (String(order.vendorId) !== req.userId) return res.status(403).json({ error: "Not your order" });
   if (order.status !== "pending") return res.status(400).json({ error: "Order has already been decided" });
-  await db.collection("orders").updateOne({ _id: objectId }, { $set: { status, updatedAt: new Date() } });
+  // Atomic transition: only succeeds if still pending under this vendor, so
+  // concurrent accept/reject calls cannot double-decide an order.
+  const updated = await db.collection("orders").updateOne(
+    { _id: objectId, vendorId: req.userId, status: "pending" },
+    { $set: { status, updatedAt: new Date() } },
+  );
+  if (!updated.modifiedCount) return res.status(400).json({ error: "Order has already been decided" });
   res.json({ message: `Order ${status}` });
 }));
 
